@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	codexauth "github.com/router-for-me/CLIProxyAPI/v6/internal/auth/codex"
@@ -36,9 +37,19 @@ const (
 	codexDefaultImageToolModel = "gpt-image-2"
 	codexLowQuotaThreshold     = 0.20
 	codexLowQuotaFallback      = 30 * time.Minute
+	codexWhamUsageURL          = "https://chatgpt.com/backend-api/wham/usage"
+	codexFiveHourWindowSeconds = 5 * 60 * 60
+	codexUsageQuotaCacheTTL    = 15 * time.Second
 )
 
 var dataTag = []byte("data:")
+
+type codexUsageQuotaCacheEntry struct {
+	checkedAt time.Time
+	metadata  map[string]any
+}
+
+var codexUsageQuotaCache sync.Map
 
 // Streamed Codex responses may emit response.output_item.done events while leaving
 // response.completed.response.output empty. Keep the stream path aligned with the
@@ -155,6 +166,9 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	apiKey, baseURL := codexCreds(auth)
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com/backend-api/codex"
+	}
+	if errQuota := e.codexUsageQuotaPreflight(ctx, auth, apiKey); errQuota != nil {
+		return resp, errQuota
 	}
 
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), baseModel, auth)
@@ -297,7 +311,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 
 		var param any
 		out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, originalPayload, body, completedData, &param)
-		resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone(), Metadata: codexLowQuotaMetadata(httpResp.Header, time.Now())}
+		resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 		return resp, nil
 	}
 	err = statusErr{code: 408, msg: "stream error: stream disconnected before completion: stream closed before response.completed"}
@@ -310,6 +324,9 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	apiKey, baseURL := codexCreds(auth)
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com/backend-api/codex"
+	}
+	if errQuota := e.codexUsageQuotaPreflight(ctx, auth, apiKey); errQuota != nil {
+		return resp, errQuota
 	}
 
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), baseModel, auth)
@@ -392,7 +409,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	reporter.EnsurePublished(ctx)
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, originalPayload, body, data, &param)
-	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone(), Metadata: codexLowQuotaMetadata(httpResp.Header, time.Now())}
+	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
 	return resp, nil
 }
 
@@ -405,6 +422,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	apiKey, baseURL := codexCreds(auth)
 	if baseURL == "" {
 		baseURL = "https://chatgpt.com/backend-api/codex"
+	}
+	if errQuota := e.codexUsageQuotaPreflight(ctx, auth, apiKey); errQuota != nil {
+		return nil, errQuota
 	}
 
 	reporter := helps.NewUsageReporter(ctx, e.Identifier(), baseModel, auth)
@@ -534,7 +554,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 		}
 	}()
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Metadata: codexLowQuotaMetadata(httpResp.Header, time.Now()), Chunks: out}, nil
+	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
 func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -996,127 +1016,299 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 	return nil
 }
 
-type codexQuotaHeaderDimension struct {
-	name            string
-	limitHeader     string
-	remainingHeader string
-	resetHeader     string
-}
-
-var codexQuotaHeaderDimensions = []codexQuotaHeaderDimension{
-	{name: "5h", limitHeader: "x-codex-5h-limit", remainingHeader: "x-codex-5h-remaining", resetHeader: "x-codex-5h-reset"},
-	{name: "5h", limitHeader: "x-codex-quota-5h-limit", remainingHeader: "x-codex-quota-5h-remaining", resetHeader: "x-codex-quota-5h-reset"},
-	{name: "5h", limitHeader: "x-codex-window-5h-limit", remainingHeader: "x-codex-window-5h-remaining", resetHeader: "x-codex-window-5h-reset"},
-}
-
-func codexLowQuotaMetadata(headers http.Header, now time.Time) map[string]any {
-	if headers == nil {
+func (e *CodexExecutor) codexUsageQuotaPreflight(ctx context.Context, auth *cliproxyauth.Auth, apiKey string) error {
+	if codexUsageQuotaPreflightDisabled(e.cfg, auth) || !codexShouldCheckWhamUsage(auth, apiKey) {
 		return nil
 	}
-	var latestRecoverAt time.Time
-	dimensions := codexQuotaHeaderDimensionsFor(headers)
-	lowDimensions := make([]string, 0, len(dimensions))
-	for _, dimension := range dimensions {
-		limit, okLimit := parseCodexQuotaNumber(headers.Get(dimension.limitHeader))
-		remaining, okRemaining := parseCodexQuotaNumber(headers.Get(dimension.remainingHeader))
-		if !okLimit || !okRemaining || limit <= 0 || remaining < 0 {
-			continue
-		}
-		ratio := remaining / limit
-		if ratio > codexLowQuotaThreshold {
-			continue
-		}
-		recoverAt, okRecoverAt := parseCodexQuotaReset(headers.Get(dimension.resetHeader), now)
-		if !okRecoverAt {
-			recoverAt = now.Add(codexLowQuotaFallback)
-		}
-		if recoverAt.After(latestRecoverAt) {
-			latestRecoverAt = recoverAt
-		}
-		lowDimensions = append(lowDimensions, fmt.Sprintf("%s %.1f%%", dimension.name, ratio*100))
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if latestRecoverAt.IsZero() {
+	now := time.Now()
+	if metadata, ok := codexUsageQuotaCacheGet(auth, now); ok {
+		if len(metadata) == 0 {
+			return nil
+		}
+		return newCodexLowQuotaStatusErr(metadata, now)
+	}
+
+	metadata, err := e.fetchCodexUsageLowQuotaMetadata(ctx, auth, apiKey, now)
+	if err != nil {
+		if errCtx := ctx.Err(); errCtx != nil {
+			return errCtx
+		}
+		log.WithError(err).Debug("codex executor: quota preflight failed")
 		return nil
 	}
-	reason := "codex 5h quota remaining at or below 20%"
-	if len(lowDimensions) > 0 {
-		reason += " (" + strings.Join(lowDimensions, ", ") + ")"
+	codexUsageQuotaCacheSet(auth, metadata, now)
+	if len(metadata) == 0 {
+		return nil
 	}
+	return newCodexLowQuotaStatusErr(metadata, now)
+}
+
+func codexUsageQuotaPreflightDisabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
+	if auth != nil {
+		if override, ok := auth.DisableCoolingOverride(); ok {
+			return override
+		}
+	}
+	return cfg != nil && cfg.DisableCooling
+}
+
+func codexShouldCheckWhamUsage(auth *cliproxyauth.Auth, apiKey string) bool {
+	if auth == nil || strings.TrimSpace(apiKey) == "" {
+		return false
+	}
+	if auth.Attributes != nil {
+		if strings.TrimSpace(auth.Attributes["api_key"]) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *CodexExecutor) fetchCodexUsageLowQuotaMetadata(ctx context.Context, auth *cliproxyauth.Auth, apiKey string, now time.Time) (map[string]any, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, codexWhamUsageURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	cfgUserAgent, _ := codexHeaderDefaults(e.cfg, auth)
+	ensureHeaderWithConfigPrecedence(req.Header, nil, "User-Agent", cfgUserAgent, codexUserAgent)
+	req.Header.Set("Originator", codexOriginator)
+	if auth != nil && auth.Metadata != nil {
+		if accountID, ok := auth.Metadata["account_id"].(string); ok && strings.TrimSpace(accountID) != "" {
+			req.Header.Set("Chatgpt-Account-Id", strings.TrimSpace(accountID))
+		}
+	}
+
+	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("codex executor: close quota preflight response body error: %v", errClose)
+		}
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("codex usage quota status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	return codexUsageLowQuotaMetadata(data, now), nil
+}
+
+func codexUsageLowQuotaMetadata(data []byte, now time.Time) map[string]any {
+	if len(data) == 0 {
+		return nil
+	}
+	root := gjson.ParseBytes(data)
+	rateLimit := firstExistingGJSON(root, "rate_limit", "rateLimit")
+	if !rateLimit.Exists() {
+		return nil
+	}
+	window, ok := codexFiveHourUsageWindow(rateLimit)
+	if !ok {
+		return nil
+	}
+	usedPercent, ok := codexUsageWindowUsedPercent(window)
+	if !ok {
+		return nil
+	}
+	remainingPercent := 100 - usedPercent
+	if remainingPercent > codexLowQuotaThreshold*100 {
+		return nil
+	}
+	recoverAt, okRecoverAt := codexUsageWindowResetAt(window, now)
+	if !okRecoverAt {
+		recoverAt = now.Add(codexLowQuotaFallback)
+	}
+	reason := fmt.Sprintf("codex 5h quota remaining at or below 20%% (wham usage %.1f%% used)", usedPercent)
 	return map[string]any{
-		cliproxyexecutor.CredentialCooldownUntilMetadataKey:  latestRecoverAt,
+		cliproxyexecutor.CredentialCooldownUntilMetadataKey:  recoverAt,
 		cliproxyexecutor.CredentialCooldownReasonMetadataKey: reason,
 	}
 }
 
-func codexQuotaHeaderDimensionsFor(headers http.Header) []codexQuotaHeaderDimension {
-	if headers == nil {
-		return codexQuotaHeaderDimensions
+func codexFiveHourUsageWindow(rateLimit gjson.Result) (gjson.Result, bool) {
+	candidates := []gjson.Result{
+		firstExistingGJSON(rateLimit, "primary_window", "primaryWindow"),
+		firstExistingGJSON(rateLimit, "secondary_window", "secondaryWindow"),
 	}
-	dimensions := make([]codexQuotaHeaderDimension, 0, len(codexQuotaHeaderDimensions)+len(headers))
-	seen := make(map[string]struct{}, len(codexQuotaHeaderDimensions)+len(headers))
-	for _, dimension := range codexQuotaHeaderDimensions {
-		dimensions = append(dimensions, dimension)
-		seen[strings.ToLower(dimension.remainingHeader)] = struct{}{}
+	for _, candidate := range candidates {
+		if !candidate.Exists() {
+			continue
+		}
+		if seconds, ok := codexUsageWindowSeconds(candidate); ok && int64(seconds) == codexFiveHourWindowSeconds {
+			return candidate, true
+		}
 	}
-	for headerName := range headers {
-		remainingHeader := strings.ToLower(strings.TrimSpace(headerName))
-		if remainingHeader == "" || !strings.Contains(remainingHeader, "remaining") {
-			continue
+	primary := candidates[0]
+	if primary.Exists() {
+		if _, ok := codexUsageWindowSeconds(primary); !ok {
+			return primary, true
 		}
-		if !isCodexFiveHourQuotaHeader(remainingHeader) {
-			continue
-		}
-		if _, ok := seen[remainingHeader]; ok {
-			continue
-		}
-		limitHeader := strings.Replace(remainingHeader, "remaining", "limit", 1)
-		if strings.TrimSpace(headers.Get(limitHeader)) == "" {
-			continue
-		}
-		resetHeader := strings.Replace(remainingHeader, "remaining", "reset", 1)
-		dimensions = append(dimensions, codexQuotaHeaderDimension{
-			name:            codexQuotaDimensionName(remainingHeader),
-			limitHeader:     limitHeader,
-			remainingHeader: remainingHeader,
-			resetHeader:     resetHeader,
-		})
-		seen[remainingHeader] = struct{}{}
 	}
-	return dimensions
+	return gjson.Result{}, false
 }
 
-func isCodexFiveHourQuotaHeader(headerName string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(headerName))
-	compact := strings.NewReplacer("-", "", "_", "", " ", "", ".", "").Replace(normalized)
-	return strings.Contains(compact, "5h") ||
-		strings.Contains(compact, "5hour") ||
-		strings.Contains(compact, "fivehour")
+func codexUsageWindowSeconds(window gjson.Result) (float64, bool) {
+	return gjsonNumber(window, "limit_window_seconds", "limitWindowSeconds", "window_seconds", "windowSeconds")
 }
 
-func codexQuotaDimensionName(remainingHeader string) string {
-	name := strings.ToLower(strings.TrimSpace(remainingHeader))
-	name = strings.TrimPrefix(name, "x-")
-	replacers := []string{
-		"ratelimit-",
-		"rate-limit-",
-		"codex-quota-",
-		"quota-",
-		"remaining-",
-		"remaining_",
-		"remaining",
+func codexUsageWindowUsedPercent(window gjson.Result) (float64, bool) {
+	if !window.Exists() {
+		return 0, false
 	}
-	for _, old := range replacers {
-		name = strings.ReplaceAll(name, old, "")
+	if allowed := firstExistingGJSON(window, "is_limit_reached", "isLimitReached", "limit_reached", "limitReached"); allowed.Exists() && allowed.Bool() {
+		return 100, true
 	}
-	name = strings.Trim(name, "-_ ")
-	if name == "" {
-		return remainingHeader
+	if value, ok := gjsonNumber(window, "used_percent", "usedPercent", "used_percentage", "usedPercentage"); ok {
+		if value >= 0 && value <= 1 {
+			value *= 100
+		}
+		return value, true
 	}
-	return name
+	limit, okLimit := gjsonNumber(window, "limit", "max", "total")
+	remaining, okRemaining := gjsonNumber(window, "remaining", "remaining_limit", "remainingLimit")
+	if okLimit && okRemaining && limit > 0 && remaining >= 0 {
+		return 100 - remaining/limit*100, true
+	}
+	return 0, false
+}
+
+func codexUsageWindowResetAt(window gjson.Result, now time.Time) (time.Time, bool) {
+	for _, key := range []string{
+		"reset_after_seconds",
+		"resetAfterSeconds",
+		"reset_in_seconds",
+		"resetInSeconds",
+		"resets_in_seconds",
+		"resetsInSeconds",
+		"seconds_until_reset",
+		"secondsUntilReset",
+		"reset_seconds",
+		"resetSeconds",
+		"reset_at",
+		"resetAt",
+		"resets_at",
+		"resetsAt",
+		"reset_time",
+		"resetTime",
+	} {
+		value := window.Get(key)
+		if !value.Exists() {
+			continue
+		}
+		if recoverAt, ok := parseCodexQuotaReset(gjsonRawString(value), now); ok {
+			return recoverAt, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func firstExistingGJSON(root gjson.Result, paths ...string) gjson.Result {
+	for _, path := range paths {
+		if result := root.Get(path); result.Exists() {
+			return result
+		}
+	}
+	return gjson.Result{}
+}
+
+func gjsonNumber(root gjson.Result, paths ...string) (float64, bool) {
+	for _, path := range paths {
+		result := root.Get(path)
+		if !result.Exists() {
+			continue
+		}
+		switch result.Type {
+		case gjson.Number:
+			return result.Float(), true
+		case gjson.String:
+			return parseCodexQuotaNumber(result.String())
+		}
+	}
+	return 0, false
+}
+
+func gjsonRawString(result gjson.Result) string {
+	if result.Type == gjson.String {
+		return result.String()
+	}
+	return result.Raw
+}
+
+func newCodexLowQuotaStatusErr(metadata map[string]any, now time.Time) error {
+	until, ok := metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey].(time.Time)
+	if !ok || until.IsZero() {
+		return nil
+	}
+	retryAfter := until.Sub(now)
+	if retryAfter < 0 {
+		retryAfter = 0
+	}
+	reason, _ := metadata[cliproxyexecutor.CredentialCooldownReasonMetadataKey].(string)
+	if strings.TrimSpace(reason) == "" {
+		reason = "codex 5h quota remaining at or below 20%"
+	}
+	msg := fmt.Sprintf(`{"error":{"message":%q,"type":"rate_limit_error","code":"quota_low"}}`, reason)
+	return statusErr{
+		code:                     http.StatusTooManyRequests,
+		msg:                      msg,
+		retryAfter:               &retryAfter,
+		credentialCooldownUntil:  until,
+		credentialCooldownReason: reason,
+	}
+}
+
+func codexUsageQuotaCacheGet(auth *cliproxyauth.Auth, now time.Time) (map[string]any, bool) {
+	key := codexUsageQuotaCacheKey(auth)
+	if key == "" {
+		return nil, false
+	}
+	raw, ok := codexUsageQuotaCache.Load(key)
+	if !ok {
+		return nil, false
+	}
+	entry, ok := raw.(codexUsageQuotaCacheEntry)
+	if !ok || entry.checkedAt.IsZero() || now.Sub(entry.checkedAt) > codexUsageQuotaCacheTTL {
+		codexUsageQuotaCache.Delete(key)
+		return nil, false
+	}
+	return entry.metadata, true
+}
+
+func codexUsageQuotaCacheSet(auth *cliproxyauth.Auth, metadata map[string]any, now time.Time) {
+	key := codexUsageQuotaCacheKey(auth)
+	if key == "" {
+		return
+	}
+	codexUsageQuotaCache.Store(key, codexUsageQuotaCacheEntry{checkedAt: now, metadata: metadata})
+}
+
+func codexUsageQuotaCacheKey(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(auth.ID); id != "" {
+		return "auth:" + id
+	}
+	if auth.Metadata != nil {
+		if accountID, ok := auth.Metadata["account_id"].(string); ok && strings.TrimSpace(accountID) != "" {
+			return "account:" + strings.TrimSpace(accountID)
+		}
+	}
+	return ""
 }
 
 func parseCodexQuotaNumber(raw string) (float64, bool) {
-	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, ",", ""))
+	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.ReplaceAll(raw, ",", ""), "%"))
 	if trimmed == "" {
 		return 0, false
 	}

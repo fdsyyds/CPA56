@@ -76,16 +76,12 @@ func TestNewCodexStatusErrTreatsCapacityAsRetryableRateLimit(t *testing.T) {
 	}
 }
 
-func TestCodexLowQuotaMetadata(t *testing.T) {
+func TestCodexUsageLowQuotaMetadata(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 
-	t.Run("low remaining 5h quota", func(t *testing.T) {
-		headers := http.Header{
-			"X-Codex-5h-Limit":     {"100"},
-			"X-Codex-5h-Remaining": {"20"},
-			"X-Codex-5h-Reset":     {"10m"},
-		}
-		metadata := codexLowQuotaMetadata(headers, now)
+	t.Run("low primary five hour window", func(t *testing.T) {
+		body := []byte(`{"rate_limit":{"primary_window":{"limit_window_seconds":18000,"used_percent":93,"reset_after_seconds":600},"secondary_window":{"limit_window_seconds":604800,"used_percent":70}}}`)
+		metadata := codexUsageLowQuotaMetadata(body, now)
 		if len(metadata) == 0 {
 			t.Fatal("expected cooldown metadata")
 		}
@@ -96,58 +92,34 @@ func TestCodexLowQuotaMetadata(t *testing.T) {
 		if want := now.Add(10 * time.Minute); !until.Equal(want) {
 			t.Fatalf("cooldown until = %v, want %v", until, want)
 		}
-		reason, _ := metadata[cliproxyexecutor.CredentialCooldownReasonMetadataKey].(string)
-		if reason == "" {
-			t.Fatal("expected cooldown reason")
-		}
 	})
 
-	t.Run("above 5h threshold does not cool down", func(t *testing.T) {
-		headers := http.Header{
-			"X-Codex-5h-Limit":     {"100"},
-			"X-Codex-5h-Remaining": {"21"},
-			"X-Codex-5h-Reset":     {"10m"},
-		}
-		if metadata := codexLowQuotaMetadata(headers, now); len(metadata) != 0 {
-			t.Fatalf("expected no metadata above threshold, got %#v", metadata)
-		}
-	})
-
-	t.Run("generic request quota does not cool down", func(t *testing.T) {
-		headers := http.Header{
-			"X-Ratelimit-Limit-Requests":     {"100"},
-			"X-Ratelimit-Remaining-Requests": {"10"},
-			"X-Ratelimit-Reset-Requests":     {"5m"},
-		}
-		if metadata := codexLowQuotaMetadata(headers, now); len(metadata) != 0 {
-			t.Fatalf("expected no metadata for generic request quota, got %#v", metadata)
-		}
-	})
-
-	t.Run("weekly quota does not cool down", func(t *testing.T) {
-		headers := http.Header{
-			"X-Codex-Weekly-Limit":     {"100"},
-			"X-Codex-Weekly-Remaining": {"10"},
-			"X-Codex-Weekly-Reset":     {"24h"},
-		}
-		if metadata := codexLowQuotaMetadata(headers, now); len(metadata) != 0 {
+	t.Run("weekly window does not cool down", func(t *testing.T) {
+		body := []byte(`{"rate_limit":{"primary_window":{"limit_window_seconds":604800,"used_percent":95,"reset_after_seconds":86400}}}`)
+		if metadata := codexUsageLowQuotaMetadata(body, now); len(metadata) != 0 {
 			t.Fatalf("expected no metadata for weekly quota, got %#v", metadata)
 		}
 	})
 
-	t.Run("discovers custom five hour remaining headers", func(t *testing.T) {
-		headers := http.Header{
-			"X-Codex-Window-5h-Limit-Messages":     {"50"},
-			"X-Codex-Window-5h-Remaining-Messages": {"5"},
-			"X-Codex-Window-5h-Reset-Messages":     {"20m"},
+	t.Run("legacy primary window without duration is five hour", func(t *testing.T) {
+		body := []byte(`{"rate_limit":{"primary_window":{"limit":100,"remaining":7,"reset_after_seconds":300},"secondary_window":{"limit_window_seconds":604800,"used_percent":20}}}`)
+		metadata := codexUsageLowQuotaMetadata(body, now)
+		if len(metadata) == 0 {
+			t.Fatal("expected cooldown metadata")
 		}
-		metadata := codexLowQuotaMetadata(headers, now)
 		until, ok := metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey].(time.Time)
 		if !ok {
 			t.Fatalf("cooldown until metadata type = %T, want time.Time", metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey])
 		}
-		if want := now.Add(20 * time.Minute); !until.Equal(want) {
+		if want := now.Add(5 * time.Minute); !until.Equal(want) {
 			t.Fatalf("cooldown until = %v, want %v", until, want)
+		}
+	})
+
+	t.Run("above threshold does not cool down", func(t *testing.T) {
+		body := []byte(`{"rate_limit":{"primary_window":{"limit_window_seconds":18000,"used_percent":79,"reset_after_seconds":600}}}`)
+		if metadata := codexUsageLowQuotaMetadata(body, now); len(metadata) != 0 {
+			t.Fatalf("expected no metadata above threshold, got %#v", metadata)
 		}
 	})
 }

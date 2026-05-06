@@ -428,9 +428,11 @@ func (e *OpenAICompatExecutor) overrideModel(payload []byte, model string) []byt
 }
 
 type statusErr struct {
-	code       int
-	msg        string
-	retryAfter *time.Duration
+	code                     int
+	msg                      string
+	retryAfter               *time.Duration
+	credentialCooldownUntil  time.Time
+	credentialCooldownReason string
 }
 
 func (e statusErr) Error() string {
@@ -441,3 +443,9 @@ func (e statusErr) Error() string {
 }
 func (e statusErr) StatusCode() int            { return e.code }
 func (e statusErr) RetryAfter() *time.Duration { return e.retryAfter }
+func (e statusErr) CredentialCooldownUntil() time.Time {
+	return e.credentialCooldownUntil
+}
+func (e statusErr) CredentialCooldownReason() string {
+	return e.credentialCooldownReason
+}
