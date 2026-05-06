@@ -79,11 +79,11 @@ func TestNewCodexStatusErrTreatsCapacityAsRetryableRateLimit(t *testing.T) {
 func TestCodexLowQuotaMetadata(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 
-	t.Run("low remaining requests", func(t *testing.T) {
+	t.Run("low remaining 5h quota", func(t *testing.T) {
 		headers := http.Header{
-			"X-Ratelimit-Limit-Requests":     {"100"},
-			"X-Ratelimit-Remaining-Requests": {"20"},
-			"X-Ratelimit-Reset-Requests":     {"10m"},
+			"X-Codex-5h-Limit":     {"100"},
+			"X-Codex-5h-Remaining": {"20"},
+			"X-Codex-5h-Reset":     {"10m"},
 		}
 		metadata := codexLowQuotaMetadata(headers, now)
 		if len(metadata) == 0 {
@@ -102,41 +102,44 @@ func TestCodexLowQuotaMetadata(t *testing.T) {
 		}
 	})
 
-	t.Run("above threshold does not cool down", func(t *testing.T) {
+	t.Run("above 5h threshold does not cool down", func(t *testing.T) {
 		headers := http.Header{
-			"X-Ratelimit-Limit-Requests":     {"100"},
-			"X-Ratelimit-Remaining-Requests": {"21"},
-			"X-Ratelimit-Reset-Requests":     {"10m"},
+			"X-Codex-5h-Limit":     {"100"},
+			"X-Codex-5h-Remaining": {"21"},
+			"X-Codex-5h-Reset":     {"10m"},
 		}
 		if metadata := codexLowQuotaMetadata(headers, now); len(metadata) != 0 {
 			t.Fatalf("expected no metadata above threshold, got %#v", metadata)
 		}
 	})
 
-	t.Run("uses latest reset for multiple low dimensions", func(t *testing.T) {
+	t.Run("generic request quota does not cool down", func(t *testing.T) {
 		headers := http.Header{
 			"X-Ratelimit-Limit-Requests":     {"100"},
 			"X-Ratelimit-Remaining-Requests": {"10"},
 			"X-Ratelimit-Reset-Requests":     {"5m"},
-			"X-Ratelimit-Limit-Tokens":       {"1,000"},
-			"X-Ratelimit-Remaining-Tokens":   {"200"},
-			"X-Ratelimit-Reset-Tokens":       {"15m"},
 		}
-		metadata := codexLowQuotaMetadata(headers, now)
-		until, ok := metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey].(time.Time)
-		if !ok {
-			t.Fatalf("cooldown until metadata type = %T, want time.Time", metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey])
-		}
-		if want := now.Add(15 * time.Minute); !until.Equal(want) {
-			t.Fatalf("cooldown until = %v, want %v", until, want)
+		if metadata := codexLowQuotaMetadata(headers, now); len(metadata) != 0 {
+			t.Fatalf("expected no metadata for generic request quota, got %#v", metadata)
 		}
 	})
 
-	t.Run("discovers custom remaining headers", func(t *testing.T) {
+	t.Run("weekly quota does not cool down", func(t *testing.T) {
 		headers := http.Header{
-			"X-Codex-Window-Limit-Messages":     {"50"},
-			"X-Codex-Window-Remaining-Messages": {"5"},
-			"X-Codex-Window-Reset-Messages":     {"20m"},
+			"X-Codex-Weekly-Limit":     {"100"},
+			"X-Codex-Weekly-Remaining": {"10"},
+			"X-Codex-Weekly-Reset":     {"24h"},
+		}
+		if metadata := codexLowQuotaMetadata(headers, now); len(metadata) != 0 {
+			t.Fatalf("expected no metadata for weekly quota, got %#v", metadata)
+		}
+	})
+
+	t.Run("discovers custom five hour remaining headers", func(t *testing.T) {
+		headers := http.Header{
+			"X-Codex-Window-5h-Limit-Messages":     {"50"},
+			"X-Codex-Window-5h-Remaining-Messages": {"5"},
+			"X-Codex-Window-5h-Reset-Messages":     {"20m"},
 		}
 		metadata := codexLowQuotaMetadata(headers, now)
 		until, ok := metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey].(time.Time)

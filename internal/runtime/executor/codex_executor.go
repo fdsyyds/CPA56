@@ -1004,11 +1004,9 @@ type codexQuotaHeaderDimension struct {
 }
 
 var codexQuotaHeaderDimensions = []codexQuotaHeaderDimension{
-	{name: "requests", limitHeader: "x-ratelimit-limit-requests", remainingHeader: "x-ratelimit-remaining-requests", resetHeader: "x-ratelimit-reset-requests"},
-	{name: "tokens", limitHeader: "x-ratelimit-limit-tokens", remainingHeader: "x-ratelimit-remaining-tokens", resetHeader: "x-ratelimit-reset-tokens"},
-	{name: "input_tokens", limitHeader: "x-ratelimit-limit-input-tokens", remainingHeader: "x-ratelimit-remaining-input-tokens", resetHeader: "x-ratelimit-reset-input-tokens"},
-	{name: "output_tokens", limitHeader: "x-ratelimit-limit-output-tokens", remainingHeader: "x-ratelimit-remaining-output-tokens", resetHeader: "x-ratelimit-reset-output-tokens"},
-	{name: "codex", limitHeader: "x-codex-quota-limit", remainingHeader: "x-codex-quota-remaining", resetHeader: "x-codex-quota-reset"},
+	{name: "5h", limitHeader: "x-codex-5h-limit", remainingHeader: "x-codex-5h-remaining", resetHeader: "x-codex-5h-reset"},
+	{name: "5h", limitHeader: "x-codex-quota-5h-limit", remainingHeader: "x-codex-quota-5h-remaining", resetHeader: "x-codex-quota-5h-reset"},
+	{name: "5h", limitHeader: "x-codex-window-5h-limit", remainingHeader: "x-codex-window-5h-remaining", resetHeader: "x-codex-window-5h-reset"},
 }
 
 func codexLowQuotaMetadata(headers http.Header, now time.Time) map[string]any {
@@ -1040,7 +1038,7 @@ func codexLowQuotaMetadata(headers http.Header, now time.Time) map[string]any {
 	if latestRecoverAt.IsZero() {
 		return nil
 	}
-	reason := "codex quota remaining at or below 20%"
+	reason := "codex 5h quota remaining at or below 20%"
 	if len(lowDimensions) > 0 {
 		reason += " (" + strings.Join(lowDimensions, ", ") + ")"
 	}
@@ -1065,6 +1063,9 @@ func codexQuotaHeaderDimensionsFor(headers http.Header) []codexQuotaHeaderDimens
 		if remainingHeader == "" || !strings.Contains(remainingHeader, "remaining") {
 			continue
 		}
+		if !isCodexFiveHourQuotaHeader(remainingHeader) {
+			continue
+		}
 		if _, ok := seen[remainingHeader]; ok {
 			continue
 		}
@@ -1082,6 +1083,14 @@ func codexQuotaHeaderDimensionsFor(headers http.Header) []codexQuotaHeaderDimens
 		seen[remainingHeader] = struct{}{}
 	}
 	return dimensions
+}
+
+func isCodexFiveHourQuotaHeader(headerName string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(headerName))
+	compact := strings.NewReplacer("-", "", "_", "", " ", "", ".", "").Replace(normalized)
+	return strings.Contains(compact, "5h") ||
+		strings.Contains(compact, "5hour") ||
+		strings.Contains(compact, "fivehour")
 }
 
 func codexQuotaDimensionName(remainingHeader string) string {
