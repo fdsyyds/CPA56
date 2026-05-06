@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/executor"
 )
 
 func TestParseCodexRetryAfter(t *testing.T) {
@@ -72,6 +74,79 @@ func TestNewCodexStatusErrTreatsCapacityAsRetryableRateLimit(t *testing.T) {
 	if err.RetryAfter() != nil {
 		t.Fatalf("expected nil explicit retryAfter for capacity fallback, got %v", *err.RetryAfter())
 	}
+}
+
+func TestCodexLowQuotaMetadata(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	t.Run("low remaining requests", func(t *testing.T) {
+		headers := http.Header{
+			"X-Ratelimit-Limit-Requests":     {"100"},
+			"X-Ratelimit-Remaining-Requests": {"20"},
+			"X-Ratelimit-Reset-Requests":     {"10m"},
+		}
+		metadata := codexLowQuotaMetadata(headers, now)
+		if len(metadata) == 0 {
+			t.Fatal("expected cooldown metadata")
+		}
+		until, ok := metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey].(time.Time)
+		if !ok {
+			t.Fatalf("cooldown until metadata type = %T, want time.Time", metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey])
+		}
+		if want := now.Add(10 * time.Minute); !until.Equal(want) {
+			t.Fatalf("cooldown until = %v, want %v", until, want)
+		}
+		reason, _ := metadata[cliproxyexecutor.CredentialCooldownReasonMetadataKey].(string)
+		if reason == "" {
+			t.Fatal("expected cooldown reason")
+		}
+	})
+
+	t.Run("above threshold does not cool down", func(t *testing.T) {
+		headers := http.Header{
+			"X-Ratelimit-Limit-Requests":     {"100"},
+			"X-Ratelimit-Remaining-Requests": {"21"},
+			"X-Ratelimit-Reset-Requests":     {"10m"},
+		}
+		if metadata := codexLowQuotaMetadata(headers, now); len(metadata) != 0 {
+			t.Fatalf("expected no metadata above threshold, got %#v", metadata)
+		}
+	})
+
+	t.Run("uses latest reset for multiple low dimensions", func(t *testing.T) {
+		headers := http.Header{
+			"X-Ratelimit-Limit-Requests":     {"100"},
+			"X-Ratelimit-Remaining-Requests": {"10"},
+			"X-Ratelimit-Reset-Requests":     {"5m"},
+			"X-Ratelimit-Limit-Tokens":       {"1,000"},
+			"X-Ratelimit-Remaining-Tokens":   {"200"},
+			"X-Ratelimit-Reset-Tokens":       {"15m"},
+		}
+		metadata := codexLowQuotaMetadata(headers, now)
+		until, ok := metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey].(time.Time)
+		if !ok {
+			t.Fatalf("cooldown until metadata type = %T, want time.Time", metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey])
+		}
+		if want := now.Add(15 * time.Minute); !until.Equal(want) {
+			t.Fatalf("cooldown until = %v, want %v", until, want)
+		}
+	})
+
+	t.Run("discovers custom remaining headers", func(t *testing.T) {
+		headers := http.Header{
+			"X-Codex-Window-Limit-Messages":     {"50"},
+			"X-Codex-Window-Remaining-Messages": {"5"},
+			"X-Codex-Window-Reset-Messages":     {"20m"},
+		}
+		metadata := codexLowQuotaMetadata(headers, now)
+		until, ok := metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey].(time.Time)
+		if !ok {
+			t.Fatalf("cooldown until metadata type = %T, want time.Time", metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey])
+		}
+		if want := now.Add(20 * time.Minute); !until.Equal(want) {
+			t.Fatalf("cooldown until = %v, want %v", until, want)
+		}
+	})
 }
 
 func TestNewCodexStatusErrClassifiesKnownCodexFailures(t *testing.T) {

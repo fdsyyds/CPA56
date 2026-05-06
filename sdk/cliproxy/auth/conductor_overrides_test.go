@@ -522,6 +522,52 @@ func TestManager_MarkResult_RespectsAuthDisableCoolingOverride(t *testing.T) {
 	}
 }
 
+func TestManager_MarkResult_AppliesCredentialCooldownOnSuccess(t *testing.T) {
+	prev := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(prev) })
+
+	m := NewManager(nil, nil, nil)
+	auth := &Auth{
+		ID:       "codex-low-quota",
+		Provider: "codex",
+	}
+	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+
+	recoverAt := time.Now().Add(10 * time.Minute).Truncate(time.Second)
+	m.MarkResult(context.Background(), Result{
+		AuthID:                   auth.ID,
+		Provider:                 "codex",
+		Model:                    "gpt-5",
+		Success:                  true,
+		CredentialCooldownUntil:  recoverAt,
+		CredentialCooldownReason: "codex quota remaining at or below 20%",
+	})
+
+	updated, ok := m.GetByID(auth.ID)
+	if !ok || updated == nil {
+		t.Fatalf("expected auth to be present")
+	}
+	if !updated.Unavailable {
+		t.Fatalf("expected credential to be unavailable during low quota cooldown")
+	}
+	if !updated.NextRetryAfter.Equal(recoverAt) {
+		t.Fatalf("NextRetryAfter = %v, want %v", updated.NextRetryAfter, recoverAt)
+	}
+	if !updated.Quota.Exceeded || updated.Quota.Reason != quotaLowCooldownReason {
+		t.Fatalf("quota state = %+v, want low quota cooldown", updated.Quota)
+	}
+	blocked, reason, next := isAuthBlockedForModel(updated, "another-codex-model", time.Now())
+	if !blocked || reason != blockReasonCooldown {
+		t.Fatalf("blocked=%v reason=%v, want low quota cooldown block", blocked, reason)
+	}
+	if !next.Equal(recoverAt) {
+		t.Fatalf("block next retry = %v, want %v", next, recoverAt)
+	}
+}
+
 func TestManager_MarkResult_RespectsAuthDisableCoolingOverride_On403(t *testing.T) {
 	prev := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)

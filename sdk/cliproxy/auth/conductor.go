@@ -72,6 +72,7 @@ const (
 	refreshIneffectiveBackoff = 30 * time.Second
 	quotaBackoffBase          = time.Second
 	quotaBackoffMax           = 30 * time.Minute
+	quotaLowCooldownReason    = "quota_low"
 )
 
 var quotaCooldownDisabled atomic.Bool
@@ -102,6 +103,11 @@ type Result struct {
 	Success bool
 	// RetryAfter carries a provider supplied retry hint (e.g. 429 retryDelay).
 	RetryAfter *time.Duration
+	// CredentialCooldownUntil asks the manager to skip this credential until the
+	// supplied time after an otherwise successful call.
+	CredentialCooldownUntil time.Time
+	// CredentialCooldownReason describes why CredentialCooldownUntil was set.
+	CredentialCooldownReason string
 	// Error describes the failure when Success is false.
 	Error *Error
 }
@@ -775,7 +781,7 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 	}
 }
 
-func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk) *cliproxyexecutor.StreamResult {
+func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel string, headers http.Header, metadata map[string]any, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk) *cliproxyexecutor.StreamResult {
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
@@ -818,7 +824,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			}
 		}
 		if !failed {
-			m.MarkResult(ctx, Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: true})
+			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, Success: true}
+			applyCredentialCooldownMetadata(&result, metadata)
+			m.MarkResult(ctx, result)
 		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}
@@ -910,7 +918,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			close(closedCh)
 			remaining = closedCh
 		}
-		return m.wrapStreamResult(ctx, auth.Clone(), provider, resultModel, streamResult.Headers, buffered, remaining), nil
+		return m.wrapStreamResult(ctx, auth.Clone(), provider, resultModel, streamResult.Headers, streamResult.Metadata, buffered, remaining), nil
 	}
 	if lastErr == nil {
 		lastErr = &Error{Code: "auth_not_found", Message: "no upstream model available"}
@@ -1353,6 +1361,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				authErr = errExec
 				continue
 			}
+			applyCredentialCooldownMetadata(&result, resp.Metadata)
 			m.MarkResult(execCtx, result)
 			return resp, nil
 		}
@@ -1432,6 +1441,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				authErr = errExec
 				continue
 			}
+			applyCredentialCooldownMetadata(&result, resp.Metadata)
 			m.MarkResult(execCtx, result)
 			return resp, nil
 		}
@@ -2081,6 +2091,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			} else {
 				clearAuthStateOnSuccess(auth, now)
 			}
+			applyCredentialCooldownOnSuccess(auth, result, now)
 		} else {
 			if result.Model != "" {
 				if !isRequestScopedNotFoundResultError(result.Error) {
@@ -2361,6 +2372,49 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.UpdatedAt = now
 }
 
+func applyCredentialCooldownOnSuccess(auth *Auth, result Result, now time.Time) {
+	if auth == nil || result.CredentialCooldownUntil.IsZero() || !result.CredentialCooldownUntil.After(now) {
+		return
+	}
+	if quotaCooldownDisabledForAuth(auth) {
+		return
+	}
+	reason := strings.TrimSpace(result.CredentialCooldownReason)
+	if reason == "" {
+		reason = "credential temporarily disabled until quota recovers"
+	}
+	auth.Unavailable = true
+	auth.Status = StatusError
+	auth.StatusMessage = reason
+	auth.NextRetryAfter = result.CredentialCooldownUntil
+	auth.Quota = QuotaState{
+		Exceeded:      true,
+		Reason:        quotaLowCooldownReason,
+		NextRecoverAt: result.CredentialCooldownUntil,
+	}
+	auth.LastError = &Error{
+		Code:       quotaLowCooldownReason,
+		Message:    reason,
+		Retryable:  true,
+		HTTPStatus: http.StatusTooManyRequests,
+	}
+	auth.UpdatedAt = now
+}
+
+func credentialCooldownActive(auth *Auth, now time.Time) (bool, time.Time) {
+	if auth == nil || !auth.Unavailable || !auth.Quota.Exceeded || auth.Quota.Reason != quotaLowCooldownReason {
+		return false, time.Time{}
+	}
+	next := auth.NextRetryAfter
+	if auth.Quota.NextRecoverAt.After(next) {
+		next = auth.Quota.NextRecoverAt
+	}
+	if next.IsZero() || !next.After(now) {
+		return false, time.Time{}
+	}
+	return true, next
+}
+
 func cloneError(err *Error) *Error {
 	if err == nil {
 		return nil
@@ -2411,6 +2465,56 @@ func retryAfterFromError(err error) *time.Duration {
 	}
 	value := *retryAfter
 	return &value
+}
+
+func applyCredentialCooldownMetadata(result *Result, metadata map[string]any) {
+	if result == nil || len(metadata) == 0 {
+		return
+	}
+	until, ok := credentialCooldownUntilFromMetadata(metadata[cliproxyexecutor.CredentialCooldownUntilMetadataKey])
+	if !ok {
+		return
+	}
+	result.CredentialCooldownUntil = until
+	if reason, okReason := metadata[cliproxyexecutor.CredentialCooldownReasonMetadataKey].(string); okReason {
+		result.CredentialCooldownReason = strings.TrimSpace(reason)
+	}
+}
+
+func credentialCooldownUntilFromMetadata(raw any) (time.Time, bool) {
+	switch value := raw.(type) {
+	case time.Time:
+		return value, !value.IsZero()
+	case *time.Time:
+		if value == nil || value.IsZero() {
+			return time.Time{}, false
+		}
+		return *value, true
+	case string:
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return time.Time{}, false
+		}
+		if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil && !parsed.IsZero() {
+			return parsed, true
+		}
+		if unixSeconds, err := strconv.ParseInt(trimmed, 10, 64); err == nil && unixSeconds > 0 {
+			return time.Unix(unixSeconds, 0), true
+		}
+	case int64:
+		if value > 0 {
+			return time.Unix(value, 0), true
+		}
+	case int:
+		if value > 0 {
+			return time.Unix(int64(value), 0), true
+		}
+	case float64:
+		if value > 0 {
+			return time.Unix(int64(value), 0), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func statusCodeFromResult(err *Error) int {
@@ -3153,6 +3257,7 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 				m.MarkResult(creditsCtx, result)
 				continue
 			}
+			applyCredentialCooldownMetadata(&result, resp.Metadata)
 			m.MarkResult(creditsCtx, result)
 			return resp, true
 		}

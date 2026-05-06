@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,8 @@ const (
 	codexUserAgent             = "codex_cli_rs/0.118.0 (Mac OS 26.3.1; arm64) iTerm.app/3.6.9"
 	codexOriginator            = "codex_cli_rs"
 	codexDefaultImageToolModel = "gpt-image-2"
+	codexLowQuotaThreshold     = 0.20
+	codexLowQuotaFallback      = 30 * time.Minute
 )
 
 var dataTag = []byte("data:")
@@ -294,7 +297,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 
 		var param any
 		out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, originalPayload, body, completedData, &param)
-		resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
+		resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone(), Metadata: codexLowQuotaMetadata(httpResp.Header, time.Now())}
 		return resp, nil
 	}
 	err = statusErr{code: 408, msg: "stream error: stream disconnected before completion: stream closed before response.completed"}
@@ -389,7 +392,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	reporter.EnsurePublished(ctx)
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, to, from, req.Model, originalPayload, body, data, &param)
-	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
+	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone(), Metadata: codexLowQuotaMetadata(httpResp.Header, time.Now())}
 	return resp, nil
 }
 
@@ -531,7 +534,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 		}
 	}()
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Metadata: codexLowQuotaMetadata(httpResp.Header, time.Now()), Chunks: out}, nil
 }
 
 func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -991,6 +994,154 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		return &retryAfter
 	}
 	return nil
+}
+
+type codexQuotaHeaderDimension struct {
+	name            string
+	limitHeader     string
+	remainingHeader string
+	resetHeader     string
+}
+
+var codexQuotaHeaderDimensions = []codexQuotaHeaderDimension{
+	{name: "requests", limitHeader: "x-ratelimit-limit-requests", remainingHeader: "x-ratelimit-remaining-requests", resetHeader: "x-ratelimit-reset-requests"},
+	{name: "tokens", limitHeader: "x-ratelimit-limit-tokens", remainingHeader: "x-ratelimit-remaining-tokens", resetHeader: "x-ratelimit-reset-tokens"},
+	{name: "input_tokens", limitHeader: "x-ratelimit-limit-input-tokens", remainingHeader: "x-ratelimit-remaining-input-tokens", resetHeader: "x-ratelimit-reset-input-tokens"},
+	{name: "output_tokens", limitHeader: "x-ratelimit-limit-output-tokens", remainingHeader: "x-ratelimit-remaining-output-tokens", resetHeader: "x-ratelimit-reset-output-tokens"},
+	{name: "codex", limitHeader: "x-codex-quota-limit", remainingHeader: "x-codex-quota-remaining", resetHeader: "x-codex-quota-reset"},
+}
+
+func codexLowQuotaMetadata(headers http.Header, now time.Time) map[string]any {
+	if headers == nil {
+		return nil
+	}
+	var latestRecoverAt time.Time
+	dimensions := codexQuotaHeaderDimensionsFor(headers)
+	lowDimensions := make([]string, 0, len(dimensions))
+	for _, dimension := range dimensions {
+		limit, okLimit := parseCodexQuotaNumber(headers.Get(dimension.limitHeader))
+		remaining, okRemaining := parseCodexQuotaNumber(headers.Get(dimension.remainingHeader))
+		if !okLimit || !okRemaining || limit <= 0 || remaining < 0 {
+			continue
+		}
+		ratio := remaining / limit
+		if ratio > codexLowQuotaThreshold {
+			continue
+		}
+		recoverAt, okRecoverAt := parseCodexQuotaReset(headers.Get(dimension.resetHeader), now)
+		if !okRecoverAt {
+			recoverAt = now.Add(codexLowQuotaFallback)
+		}
+		if recoverAt.After(latestRecoverAt) {
+			latestRecoverAt = recoverAt
+		}
+		lowDimensions = append(lowDimensions, fmt.Sprintf("%s %.1f%%", dimension.name, ratio*100))
+	}
+	if latestRecoverAt.IsZero() {
+		return nil
+	}
+	reason := "codex quota remaining at or below 20%"
+	if len(lowDimensions) > 0 {
+		reason += " (" + strings.Join(lowDimensions, ", ") + ")"
+	}
+	return map[string]any{
+		cliproxyexecutor.CredentialCooldownUntilMetadataKey:  latestRecoverAt,
+		cliproxyexecutor.CredentialCooldownReasonMetadataKey: reason,
+	}
+}
+
+func codexQuotaHeaderDimensionsFor(headers http.Header) []codexQuotaHeaderDimension {
+	if headers == nil {
+		return codexQuotaHeaderDimensions
+	}
+	dimensions := make([]codexQuotaHeaderDimension, 0, len(codexQuotaHeaderDimensions)+len(headers))
+	seen := make(map[string]struct{}, len(codexQuotaHeaderDimensions)+len(headers))
+	for _, dimension := range codexQuotaHeaderDimensions {
+		dimensions = append(dimensions, dimension)
+		seen[strings.ToLower(dimension.remainingHeader)] = struct{}{}
+	}
+	for headerName := range headers {
+		remainingHeader := strings.ToLower(strings.TrimSpace(headerName))
+		if remainingHeader == "" || !strings.Contains(remainingHeader, "remaining") {
+			continue
+		}
+		if _, ok := seen[remainingHeader]; ok {
+			continue
+		}
+		limitHeader := strings.Replace(remainingHeader, "remaining", "limit", 1)
+		if strings.TrimSpace(headers.Get(limitHeader)) == "" {
+			continue
+		}
+		resetHeader := strings.Replace(remainingHeader, "remaining", "reset", 1)
+		dimensions = append(dimensions, codexQuotaHeaderDimension{
+			name:            codexQuotaDimensionName(remainingHeader),
+			limitHeader:     limitHeader,
+			remainingHeader: remainingHeader,
+			resetHeader:     resetHeader,
+		})
+		seen[remainingHeader] = struct{}{}
+	}
+	return dimensions
+}
+
+func codexQuotaDimensionName(remainingHeader string) string {
+	name := strings.ToLower(strings.TrimSpace(remainingHeader))
+	name = strings.TrimPrefix(name, "x-")
+	replacers := []string{
+		"ratelimit-",
+		"rate-limit-",
+		"codex-quota-",
+		"quota-",
+		"remaining-",
+		"remaining_",
+		"remaining",
+	}
+	for _, old := range replacers {
+		name = strings.ReplaceAll(name, old, "")
+	}
+	name = strings.Trim(name, "-_ ")
+	if name == "" {
+		return remainingHeader
+	}
+	return name
+}
+
+func parseCodexQuotaNumber(raw string) (float64, bool) {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, ",", ""))
+	if trimmed == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+func parseCodexQuotaReset(raw string, now time.Time) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
+	}
+	if duration, err := time.ParseDuration(trimmed); err == nil && duration > 0 {
+		return now.Add(duration), true
+	}
+	if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil && parsed.After(now) {
+		return parsed, true
+	}
+	if parsed, err := http.ParseTime(trimmed); err == nil && parsed.After(now) {
+		return parsed, true
+	}
+	if seconds, err := strconv.ParseFloat(trimmed, 64); err == nil && seconds > 0 {
+		if seconds > 1_000_000_000 {
+			parsed := time.Unix(int64(seconds), 0)
+			if parsed.After(now) {
+				return parsed, true
+			}
+		}
+		return now.Add(time.Duration(seconds * float64(time.Second))), true
+	}
+	return time.Time{}, false
 }
 
 func codexCreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {

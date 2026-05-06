@@ -14,6 +14,14 @@ const RequestedModelMetadataKey = "requested_model"
 // It is optional and may be absent for non-HTTP executions.
 const RequestPathMetadataKey = "request_path"
 
+// CredentialCooldownUntilMetadataKey carries a provider-supplied time until which
+// the selected credential should be skipped after an otherwise successful call.
+const CredentialCooldownUntilMetadataKey = "credential_cooldown_until"
+
+// CredentialCooldownReasonMetadataKey carries a short human-readable reason for
+// CredentialCooldownUntilMetadataKey.
+const CredentialCooldownReasonMetadataKey = "credential_cooldown_reason"
+
 // DisallowFreeAuthMetadataKey instructs auth selection to skip known free-tier credentials.
 const DisallowFreeAuthMetadataKey = "disallow_free_auth"
 
@@ -81,6 +89,8 @@ type StreamChunk struct {
 type StreamResult struct {
 	// Headers carries upstream HTTP response headers from the initial connection.
 	Headers http.Header
+	// Metadata exposes optional structured data for auth state updates.
+	Metadata map[string]any
 	// Chunks is the channel of streaming payload units.
 	Chunks <-chan StreamChunk
 }
